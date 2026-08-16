@@ -1,0 +1,459 @@
+# ============================================================================
+# Active Ledger Intelligence — Smart Expense Tracker (single-file Flask app)
+#
+# requirements.txt (create it with these lines, or just pip install flask gunicorn)
+#   Flask==3.0.3
+#   Werkzeug==3.0.3
+#   Jinja2==3.1.4
+#   gunicorn==22.0.0
+#
+# Run
+#   pip install flask gunicorn
+#   python app.py
+#   open http127.0.0.15000
+# ============================================================================
+
+import csv
+import io
+import os
+import sqlite3
+from datetime import datetime, date
+
+from flask import Flask, Response, g, redirect, render_template_string, request, url_for
+
+APP_NAME = Active Ledger Intelligence
+DB_PATH = os.environ.get(EXPENSE_DB, expenses.db)
+
+CATEGORIES = [Food, Transport, Shopping, Bills, Health,
+              Entertainment, Education, Other]
+
+app = Flask(__name__)
+
+
+# ---------------------------------------------------------------- Database
+def get_db()
+    if db not in g
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_exc)
+    db = g.pop(db, None)
+    if db is not None
+        db.close()
+
+
+def init_db()
+    db = sqlite3.connect(DB_PATH)
+    db.executescript(
+        
+        CREATE TABLE IF NOT EXISTS expenses (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            title       TEXT    NOT NULL,
+            amount      REAL    NOT NULL,
+            category    TEXT    NOT NULL,
+            spent_on    TEXT    NOT NULL,
+            note        TEXT    DEFAULT '',
+            created_at  TEXT    NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        
+    )
+    db.commit()
+    db.close()
+
+
+def get_budget() - float
+    row = get_db().execute(SELECT value FROM settings WHERE key = 'monthly_budget').fetchone()
+    return float(row[value]) if row else 0.0
+
+
+def set_budget(value float)
+    db = get_db()
+    db.execute(
+        INSERT INTO settings (key, value) VALUES ('monthly_budget', ) 
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+        (str(value),),
+    )
+    db.commit()
+
+
+# ----------------------------------------------------------------- Helpers
+def inr(value float) - str
+    Indian numbering format, e.g. ₹12,34,567.89
+    neg = value  0
+    value = abs(round(float(value), 2))
+    whole, dec = f{value.2f}.split(.)
+    if len(whole)  3
+        head, tail = whole[-3], whole[-3]
+        parts = []
+        while len(head)  2
+            parts.insert(0, head[-2])
+            head = head[-2]
+        if head
+            parts.insert(0, head)
+        whole = ,.join(parts) + , + tail
+    out = f₹{whole}.{dec}
+    return f-{out} if neg else out
+
+
+app.jinja_env.filters[inr] = inr
+
+
+def query_expenses(search=, category=, date_from=, date_to=)
+    sql, args = SELECT  FROM expenses WHERE 1=1, []
+    if search
+        sql +=  AND lower(title) LIKE ; args.append(f%{search.lower()}%)
+    if category
+        sql +=  AND category = ; args.append(category)
+    if date_from
+        sql +=  AND spent_on = ; args.append(date_from)
+    if date_to
+        sql +=  AND spent_on = ; args.append(date_to)
+    sql +=  ORDER BY spent_on DESC, id DESC
+    return get_db().execute(sql, args).fetchall()
+
+
+def build_stats(rows)
+    today = date.today()
+    month_prefix = today.strftime(%Y-%m)
+
+    total = sum(r[amount] for r in rows)
+    month_rows = [r for r in rows if r[spent_on].startswith(month_prefix)]
+    month_total = sum(r[amount] for r in month_rows)
+
+    by_category = {}
+    for r in rows
+        by_category[r[category]] = by_category.get(r[category], 0) + r[amount]
+    top_category = max(by_category.items(), key=lambda kv kv[1]) if by_category else (—, 0)
+
+    daily = {}
+    for r in month_rows
+        day = int(r[spent_on][810])
+        daily[day] = daily.get(day, 0) + r[amount]
+    days_in_month = (date(today.year + (today.month == 12), (today.month % 12) + 1, 1)
+                     - date(today.year, today.month, 1)).days
+    daily_series = [(d, daily.get(d, 0)) for d in range(1, days_in_month + 1)]
+    max_daily = max([v for _, v in daily_series] or [0]) or 1
+
+    budget = get_budget()
+    used_pct = (month_total  budget  100) if budget else 0
+
+    return {
+        total total,
+        month_total month_total,
+        count len(rows),
+        month_count len(month_rows),
+        avg (total  len(rows)) if rows else 0,
+        top_category top_category[0],
+        top_category_value top_category[1],
+        by_category sorted(by_category.items(), key=lambda kv -kv[1]),
+        daily_series daily_series,
+        max_daily max_daily,
+        budget budget,
+        used_pct used_pct,
+        remaining budget - month_total,
+        over_budget budget  0 and month_total  budget,
+        month_label today.strftime(%B %Y),
+    }
+
+
+# ------------------------------------------------------------------ Routes
+@app.route()
+def index()
+    search = request.args.get(search, ).strip()
+    category = request.args.get(category, ).strip()
+    date_from = request.args.get(from, ).strip()
+    date_to = request.args.get(to, ).strip()
+
+    rows = query_expenses(search, category, date_from, date_to)
+    stats = build_stats(rows)
+
+    return render_template_string(
+        TEMPLATE,
+        app_name=APP_NAME,
+        rows=rows,
+        stats=stats,
+        categories=CATEGORIES,
+        filters={search search, category category, from date_from, to date_to},
+        today=date.today().isoformat(),
+    )
+
+
+@app.post(expenses)
+def create_expense()
+    form = request.form
+    try
+        amount = float(form.get(amount, 0))
+    except ValueError
+        amount = 0.0
+    title = (form.get(title) or ).strip()
+    if not title or amount = 0
+        return redirect(url_for(index))
+
+    db = get_db()
+    db.execute(
+        INSERT INTO expenses (title, amount, category, spent_on, note, created_at) 
+        VALUES (, , , , , ),
+        (title, amount, form.get(category) or Other,
+         form.get(spent_on) or date.today().isoformat(),
+         (form.get(note) or ).strip(), datetime.utcnow().isoformat()),
+    )
+    db.commit()
+    return redirect(url_for(index))
+
+
+@app.post(expensesintexpense_iddelete)
+def delete_expense(expense_id int)
+    db = get_db()
+    db.execute(DELETE FROM expenses WHERE id = , (expense_id,))
+    db.commit()
+    return redirect(url_for(index))
+
+
+@app.post(budget)
+def update_budget()
+    try
+        set_budget(float(request.form.get(monthly_budget, 0)))
+    except ValueError
+        pass
+    return redirect(url_for(index))
+
+
+@app.get(export.csv)
+def export_csv()
+    rows = query_expenses(
+        request.args.get(search, ), request.args.get(category, ),
+        request.args.get(from, ), request.args.get(to, ),
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([Date, Title, Category, Amount (INR), Note])
+    for r in rows
+        writer.writerow([r[spent_on], r[title], r[category], f'{r[amount].2f}', r[note]])
+    return Response(
+        buf.getvalue(),
+        mimetype=textcsv,
+        headers={Content-Disposition f'attachment; filename=expenses-{date.today().isoformat()}.csv'},
+    )
+
+
+# ---------------------------------------------------------------- Template
+TEMPLATE = r
+!doctype html
+html lang=en
+head
+meta charset=utf-8
+meta name=viewport content=width=device-width, initial-scale=1
+title{{ app_name }} — Smart Expense Trackertitle
+link rel=preconnect href=httpsfonts.googleapis.com
+link href=httpsfonts.googleapis.comcss2family=Libre+Baskervillewght@400;700&family=IBM+Plex+Sanswght@400;500;600&display=swap rel=stylesheet
+style
+  root{
+    --bg#f7f3ec; --surface#fffdf9; --border#e3d9c9; --text#2f2a24;
+    --muted#867a68; --accent#a4623c; --accent-soft#f0e2d5; --danger#b3402f;
+    --ok#4f7a52; --radius16px;
+  }
+  {box-sizingborder-box}
+  body{margin0;backgroundvar(--bg);colorvar(--text);font-family'IBM Plex Sans',system-ui,sans-serif}
+  h1,h2,h3{font-family'Libre Baskerville',Georgia,serif;font-weight700;margin0}
+  .wrap{max-width1120px;margin0 auto;padding28px 20px 64px}
+  header{displayflex;justify-contentspace-between;align-itemscenter;gap16px;margin-bottom24px;flex-wrapwrap}
+  .brand{displayflex;align-itemscenter;gap12px}
+  .logo{width40px;height40px;border-radius12px;backgroundvar(--accent);color#fff;displaygrid;place-itemscenter;font-family'Libre Baskerville',serif}
+  .sub{colorvar(--muted);font-size13px}
+  .grid{displaygrid;gap16px;grid-template-columnsrepeat(12,1fr)}
+  .card{backgroundvar(--surface);border1px solid var(--border);border-radiusvar(--radius);padding18px}
+  .c3{grid-columnspan 3}.c4{grid-columnspan 4}.c6{grid-columnspan 6}.c8{grid-columnspan 8}.c12{grid-columnspan 12}
+  @media(max-width900px){.c3,.c4,.c6,.c8{grid-columnspan 12}}
+  .label{font-size12px;text-transformuppercase;letter-spacing.08em;colorvar(--muted)}
+  .value{font-family'Libre Baskerville',serif;font-size26px;margin-top6px}
+  .bar{height10px;border-radius99px;backgroundvar(--accent-soft);overflowhidden;margin-top12px}
+  .bar  span{displayblock;height100%;backgroundvar(--ok)}
+  .bar.over  span{backgroundvar(--danger)}
+  .alert{background#fbe9e5;border1px solid #eec6bd;colorvar(--danger);padding12px 16px;border-radius12px;font-size14px}
+  table{width100%;border-collapsecollapse;font-size14px}
+  th{text-alignleft;colorvar(--muted);font-weight500;font-size12px;text-transformuppercase;letter-spacing.06em;padding8px}
+  td{padding10px 8px;border-top1px solid var(--border)}
+  .pill{backgroundvar(--accent-soft);colorvar(--accent);border-radius99px;padding3px 10px;font-size12px}
+  input,select,button{fontinherit;border-radius10px;border1px solid var(--border);padding9px 12px;background#fff;colorvar(--text)}
+  button{cursorpointer}
+  .btn{backgroundvar(--accent);color#fff;border-colorvar(--accent)}
+  .btn-ghost{backgroundtransparent}
+  .row{displayflex;gap10px;flex-wrapwrap;align-itemsend}
+  .field{displayflex;flex-directioncolumn;gap5px}
+  .field .label{font-size11px}
+  .chart{displayflex;align-itemsflex-end;gap3px;height140px;margin-top14px}
+  .chart div{flex1;backgroundvar(--accent);border-radius3px 3px 0 0;min-height2px;opacity.85}
+  .catrow{displayflex;align-itemscenter;gap10px;margin-top10px;font-size13px}
+  .catbar{flex1;height8px;border-radius99px;backgroundvar(--accent-soft)}
+  .catbar span{displayblock;height100%;border-radius99px;backgroundvar(--accent)}
+  .del{colorvar(--danger);backgroundnone;bordernone;padding4px;font-size13px}
+style
+head
+body
+div class=wrap
+  header
+    div class=brand
+      div class=logoAdiv
+      div
+        h1 style=font-size20px{{ app_name }}h1
+        div class=subSmart Expense Tracker · {{ stats.month_label }}div
+      div
+    div
+    form method=post action=budget class=row
+      div class=field
+        span class=labelMonthly budget (₹)span
+        input type=number step=0.01 min=0 name=monthly_budget value={{ '%.2f'format(stats.budget) }}
+      div
+      button class=btn type=submitSavebutton
+    form
+  header
+
+  {% if stats.over_budget %}
+  div class=alert style=margin-bottom16px
+    Budget exceeded — you have spent {{ stats.month_totalinr }} of {{ stats.budgetinr }} this month
+    ({{ (stats.month_total - stats.budget)inr }} over).
+  div
+  {% endif %}
+
+  div class=grid
+    div class=card c6
+      div class=labelSpent this monthdiv
+      div class=value{{ stats.month_totalinr }}div
+      {% if stats.budget  0 %}
+        div class=bar {% if stats.over_budget %}over{% endif %}
+          span style=width{{ [stats.used_pct, 100]min }}%span
+        div
+        div class=sub style=margin-top8px
+          {{ '%.0f'format(stats.used_pct) }}% of {{ stats.budgetinr }} ·
+          {% if stats.remaining = 0 %}{{ stats.remaininginr }} left{% else %}over by {{ (-stats.remaining)inr }}{% endif %}
+        div
+      {% else %}
+        div class=sub style=margin-top10pxSet a monthly budget to track your limit.div
+      {% endif %}
+    div
+
+    div class=card c3
+      div class=labelTotal spentdiv
+      div class=value{{ stats.totalinr }}div
+      div class=suball timediv
+    div
+
+    div class=card c3
+      div class=labelTransactionsdiv
+      div class=value{{ stats.count }}div
+      div class=sub{{ stats.month_count }} this monthdiv
+    div
+
+    div class=card c4
+      div class=labelTop categorydiv
+      div class=value style=font-size22px{{ stats.top_category }}div
+      div class=sub{{ stats.top_category_valueinr }}div
+    div
+
+    div class=card c4
+      div class=labelAverage expensediv
+      div class=value{{ stats.avginr }}div
+      div class=subper transactiondiv
+    div
+
+    div class=card c4
+      div class=labelRemaining budgetdiv
+      div class=value{{ stats.remaininginr if stats.budget  0 else '—' }}div
+      div class=sub{{ stats.month_label }}div
+    div
+
+    div class=card c8
+      div class=labelDaily spending — {{ stats.month_label }}div
+      div class=chart
+        {% for day, amt in stats.daily_series %}
+          div title=Day {{ day }} {{ amtinr }} style=height{{ (amt  stats.max_daily  100)round(1) }}%div
+        {% endfor %}
+      div
+    div
+
+    div class=card c4
+      div class=labelBy categorydiv
+      {% for name, amt in stats.by_category[6] %}
+        div class=catrow
+          span style=width84px{{ name }}span
+          span class=catbarspan style=width{{ (amt  stats.by_category[0][1]  100)round(1) }}%spanspan
+          span class=sub{{ amtinr }}span
+        div
+      {% else %}
+        div class=sub style=margin-top10pxNo expenses yet.div
+      {% endfor %}
+    div
+
+    div class=card c12
+      h2 style=font-size16px;margin-bottom12pxAdd expenseh2
+      form method=post action=expenses class=row
+        div class=fieldspan class=labelTitlespaninput name=title required placeholder=Groceriesdiv
+        div class=fieldspan class=labelAmount (₹)spaninput name=amount type=number step=0.01 min=0.01 requireddiv
+        div class=fieldspan class=labelCategoryspan
+          select name=category{% for c in categories %}option{{ c }}option{% endfor %}select
+        div
+        div class=fieldspan class=labelDatespaninput name=spent_on type=date value={{ today }}div
+        div class=fieldspan class=labelNotespaninput name=note placeholder=optionaldiv
+        button class=btn type=submitAddbutton
+      form
+    div
+
+    div class=card c12
+      div class=row style=justify-contentspace-between
+        h2 style=font-size16pxExpensesh2
+        a href=export.csvsearch={{ filters.search }}&category={{ filters.category }}&from={{ filters['from'] }}&to={{ filters.to }}
+          button class=btn-ghost type=buttonExport CSVbutton
+        a
+      div
+
+      form method=get action= class=row style=margin14px 0
+        div class=fieldspan class=labelSearchspaninput name=search value={{ filters.search }} placeholder=Expense namediv
+        div class=fieldspan class=labelCategoryspan
+          select name=category
+            option value=Alloption
+            {% for c in categories %}option {% if filters.category == c %}selected{% endif %}{{ c }}option{% endfor %}
+          select
+        div
+        div class=fieldspan class=labelFromspaninput type=date name=from value={{ filters['from'] }}div
+        div class=fieldspan class=labelTospaninput type=date name=to value={{ filters.to }}div
+        button class=btn type=submitFilterbutton
+        a href=button class=btn-ghost type=buttonClearbuttona
+      form
+
+      table
+        theadtrthDateththTitleththCategoryththNotethth style=text-alignrightAmountthththtrthead
+        tbody
+        {% for r in rows %}
+          tr
+            td{{ r['spent_on'] }}td
+            td{{ r['title'] }}td
+            tdspan class=pill{{ r['category'] }}spantd
+            td class=sub{{ r['note'] }}td
+            td style=text-alignright{{ r['amount']inr }}td
+            td style=text-alignright
+              form method=post action=expenses{{ r['id'] }}deletebutton class=del type=submitDeletebuttonform
+            td
+          tr
+        {% else %}
+          trtd colspan=6 class=sub style=padding22px;text-aligncenterNo expenses match your filters.tdtr
+        {% endfor %}
+        tbody
+      table
+    div
+  div
+div
+body
+html
+
+
+
+if __name__ == __main__
+    init_db()
+    app.run(debug=True, port=int(os.environ.get(PORT, 5000)))
